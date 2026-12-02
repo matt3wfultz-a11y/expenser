@@ -1,8 +1,9 @@
 import Dexie, { type EntityTable } from 'dexie'
 import type { ParsedRow } from './csv'
+import { planAutoLinks } from './receiptMatch'
 import { makeSuggester, merchantKey } from './suggest'
 import { BUILTIN_CATEGORIES } from './taxCategories'
-import type { Category, ImportRecord, Transaction } from './types'
+import type { Category, ImportRecord, Receipt, ReceiptOriginal, Setting, Transaction } from './types'
 
 // Everything lives in the browser's IndexedDB. Nothing is sent to a server.
 
@@ -10,6 +11,9 @@ export class ExpenserDB extends Dexie {
   categories!: EntityTable<Category, 'id'>
   transactions!: EntityTable<Transaction, 'id'>
   imports!: EntityTable<ImportRecord, 'id'>
+  receipts!: EntityTable<Receipt, 'id'>
+  originals!: EntityTable<ReceiptOriginal, 'id'>
+  settings!: EntityTable<Setting, 'key'>
 
   constructor(name = 'expenser') {
     super(name)
@@ -17,6 +21,12 @@ export class ExpenserDB extends Dexie {
       categories: 'id, group',
       transactions: '++id, importId, categoryId, fingerprint, merchantKey, date',
       imports: '++id',
+    })
+    // Email receipts. Originals live in their own table so loading the receipt list stays light.
+    this.version(2).stores({
+      receipts: '++id, &messageId, gmailId, transactionId, date',
+      originals: 'id',
+      settings: 'key',
     })
   }
 }
@@ -70,7 +80,7 @@ export async function importRows(
   database: ExpenserDB = db,
 ): Promise<ImportRecord> {
   const fps = accountFingerprints(rows, account)
-  return database.transaction('rw', database.transactions, database.imports, database.categories, async () => {
+  return database.transaction('rw', [database.transactions, database.imports, database.categories, database.receipts], async () => {
     const existing = await existingFingerprints(fps, database)
     const record: ImportRecord = {
       fileName,
@@ -105,6 +115,7 @@ export async function importRows(
     await database.transactions.bulkAdd(fresh)
     await database.imports.update(importId, { added: record.added, duplicates: record.duplicates })
     await refreshSuggestions(database)
+    await autoLinkReceipts(database)
     return { ...record, id: importId }
   })
 }
@@ -157,11 +168,52 @@ export async function setNotes(id: number, notes: string, database: ExpenserDB =
 }
 
 export async function deleteImport(importId: number, database: ExpenserDB = db): Promise<void> {
-  await database.transaction('rw', database.transactions, database.imports, database.categories, async () => {
-    await database.transactions.where('importId').equals(importId).delete()
+  await database.transaction('rw', [database.transactions, database.imports, database.categories, database.receipts], async () => {
+    const ids = (await database.transactions.where('importId').equals(importId).primaryKeys()) as number[]
+    await database.transactions.bulkDelete(ids)
     await database.imports.delete(importId)
+    await unlinkReceiptsOf(ids, database)
     await refreshSuggestions(database)
+    await autoLinkReceipts(database)
   })
+}
+
+// ── Receipt links ─────────────────────────────────────────────────────────────
+
+/** Receipts whose transactions were deleted go back to needing a match. */
+export async function unlinkReceiptsOf(transactionIds: number[], database: ExpenserDB = db): Promise<void> {
+  if (!transactionIds.length) return
+  await database.receipts
+    .where('transactionId')
+    .anyOf(transactionIds)
+    .modify({ transactionId: null, link: null })
+}
+
+/** Link open receipts to the charges that paid for them, where the match is clear. Returns how many were linked. */
+export async function autoLinkReceipts(database: ExpenserDB = db): Promise<number> {
+  return database.transaction('rw', [database.receipts, database.transactions, database.categories], async () => {
+    const receipts = await database.receipts.toArray()
+    if (!receipts.some((r) => r.transactionId === null && !r.ignored)) return 0
+    const excluded = new Set((await database.categories.toArray()).filter((c) => c.excluded).map((c) => c.id))
+    const transactions = (await database.transactions.toArray()).filter((t) => !t.categoryId || !excluded.has(t.categoryId))
+    const links = planAutoLinks(receipts, transactions)
+    if (links.length) {
+      await database.receipts.bulkUpdate(
+        links.map((l) => ({ key: l.receiptId, changes: { transactionId: l.transactionId, link: 'auto' as const } })),
+      )
+    }
+    return links.length
+  })
+}
+
+// ── Settings ──────────────────────────────────────────────────────────────────
+
+export async function getSetting<T>(key: string, database: ExpenserDB = db): Promise<T | undefined> {
+  return (await database.settings.get(key))?.value as T | undefined
+}
+
+export async function setSetting(key: string, value: unknown, database: ExpenserDB = db): Promise<void> {
+  await database.settings.put({ key, value })
 }
 
 export function newCategoryId(): string {
@@ -195,20 +247,53 @@ export async function deleteCategory(id: string, database: ExpenserDB = db): Pro
 
 export interface Backup {
   app: 'expenser'
-  version: 1
+  /** 1: transactions only. 2: adds email receipts and their original emails (base64). */
+  version: 1 | 2
   exportedAt: string
   categories: Category[]
   imports: ImportRecord[]
   transactions: Transaction[]
+  receipts?: Receipt[]
+  originals?: { id: number; raw: string }[]
+  settings?: Setting[]
 }
 
+export function toBase64(bytes: Uint8Array): string {
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+  return btoa(binary)
+}
+
+export function fromBase64(text: string): Uint8Array {
+  const binary = atob(text)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return bytes
+}
+
+// Settings that belong to this browser (sign-in state, sync progress) are not backed up.
+const BACKED_UP_SETTINGS = new Set(['googleClientId', 'gmailQuery'])
+
 export async function exportBackup(database: ExpenserDB = db): Promise<Backup> {
-  const [categories, imports, transactions] = await Promise.all([
+  const [categories, imports, transactions, receipts, originals, settings] = await Promise.all([
     database.categories.toArray(),
     database.imports.toArray(),
     database.transactions.toArray(),
+    database.receipts.toArray(),
+    database.originals.toArray(),
+    database.settings.toArray(),
   ])
-  return { app: 'expenser', version: 1, exportedAt: new Date().toISOString(), categories, imports, transactions }
+  return {
+    app: 'expenser',
+    version: 2,
+    exportedAt: new Date().toISOString(),
+    categories,
+    imports,
+    transactions,
+    receipts,
+    originals: originals.map((o) => ({ id: o.id, raw: toBase64(o.raw) })),
+    settings: settings.filter((s) => BACKED_UP_SETTINGS.has(s.key)),
+  }
 }
 
 export function parseBackup(text: string): Backup {
@@ -222,24 +307,39 @@ export function parseBackup(text: string): Backup {
   if (b?.app !== 'expenser' || !Array.isArray(b.categories) || !Array.isArray(b.transactions) || !Array.isArray(b.imports)) {
     throw new Error('That file is not an Expenser backup.')
   }
-  if (b.version !== 1) throw new Error(`Unsupported backup version: ${String(b.version)}`)
+  if (b.version !== 1 && b.version !== 2) throw new Error(`Unsupported backup version: ${String(b.version)}`)
+  if (b.receipts !== undefined && !Array.isArray(b.receipts)) throw new Error('That file is not an Expenser backup.')
   return b as Backup
 }
 
 /** Replace all data with the backup's contents. */
 export async function restoreBackup(backup: Backup, database: ExpenserDB = db): Promise<void> {
-  await database.transaction('rw', database.categories, database.transactions, database.imports, async () => {
-    await Promise.all([database.categories.clear(), database.transactions.clear(), database.imports.clear()])
+  const originals = (backup.originals ?? []).map((o) => ({ id: o.id, raw: fromBase64(o.raw) }))
+  await database.transaction('rw', allTables(database), async () => {
+    await Promise.all(dataTables(database).map((t) => t.clear()))
+    // The receipts are replaced, so the next Gmail sync looks back from the start again.
+    await database.settings.delete('gmailLastSync')
     await database.categories.bulkAdd(backup.categories)
     await database.imports.bulkAdd(backup.imports)
     await database.transactions.bulkAdd(backup.transactions)
+    await database.receipts.bulkAdd(backup.receipts ?? [])
+    await database.originals.bulkAdd(originals)
+    await database.settings.bulkPut(backup.settings ?? [])
   })
   await ensureBuiltins(database)
 }
 
+function dataTables(database: ExpenserDB) {
+  return [database.categories, database.transactions, database.imports, database.receipts, database.originals]
+}
+
+function allTables(database: ExpenserDB) {
+  return [...dataTables(database), database.settings]
+}
+
 export async function clearAll(database: ExpenserDB = db): Promise<void> {
-  await database.transaction('rw', database.categories, database.transactions, database.imports, async () => {
-    await Promise.all([database.categories.clear(), database.transactions.clear(), database.imports.clear()])
+  await database.transaction('rw', allTables(database), async () => {
+    await Promise.all(allTables(database).map((t) => t.clear()))
   })
   await ensureBuiltins(database)
 }

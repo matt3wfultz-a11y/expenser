@@ -3,15 +3,16 @@ import { formShort } from '../lib/categories'
 import { download, summaryCsv, transactionsCsv } from '../lib/export'
 import { summarize, yearOf } from '../lib/summary'
 import { GROUP_LABELS } from '../lib/taxCategories'
-import type { Category, Transaction } from '../lib/types'
+import type { Category, Receipt, Transaction } from '../lib/types'
 import { money, plural } from '../format'
 
 interface Props {
   categories: Category[]
   transactions: Transaction[]
+  receipts: Receipt[]
 }
 
-export function SummaryView({ categories, transactions }: Props) {
+export function SummaryView({ categories, transactions, receipts }: Props) {
   const years = useMemo(() => [...new Set(transactions.map(yearOf))].sort().reverse(), [transactions])
   const [picked, setPicked] = useState<string | null>(null)
   // Default to the most recent year with data; "" means all years.
@@ -130,7 +131,7 @@ export function SummaryView({ categories, transactions }: Props) {
       <h3>Export</h3>
       <div className="row">
         <button onClick={() => download(`expenser-summary-${suffix}.csv`, summaryCsv(summary))}>Summary CSV</button>
-        <button onClick={() => download(`expenser-transactions-${suffix}.csv`, transactionsCsv(inYear, categories))}>
+        <button onClick={() => download(`expenser-transactions-${suffix}.csv`, transactionsCsv(inYear, categories, receipts))}>
           Transactions CSV ({inYear.length.toLocaleString()})
         </button>
       </div>

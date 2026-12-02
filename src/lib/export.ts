@@ -2,15 +2,28 @@ import Papa from 'papaparse'
 import { taxTarget, toMap } from './categories'
 import { round2 } from './csv'
 import type { Summary } from './summary'
-import type { Category, Transaction } from './types'
+import type { Category, Receipt, Transaction } from './types'
 
 /** Stop spreadsheet apps from treating text cells as formulas. */
-function safeText(value: string): string {
+export function safeText(value: string): string {
   return /^[=+\-@\t\r]/.test(value) ? `'${value}` : value
 }
 
-export function transactionsCsv(transactions: Transaction[], categories: Category[]): string {
+/** "Amazon order 112-123…", one per receipt linked to the transaction. */
+function receiptLabels(receipts: Receipt[]): Map<number, string> {
+  const labels = new Map<number, string[]>()
+  for (const r of receipts) {
+    if (r.transactionId === null) continue
+    const list = labels.get(r.transactionId) ?? []
+    list.push(r.orderNumber ? `${r.merchant} order ${r.orderNumber}` : `${r.merchant} email ${r.date}`)
+    labels.set(r.transactionId, list)
+  }
+  return new Map([...labels].map(([id, l]) => [id, l.join('; ')]))
+}
+
+export function transactionsCsv(transactions: Transaction[], categories: Category[], receipts: Receipt[] = []): string {
   const map = toMap(categories)
+  const receiptFor = receiptLabels(receipts)
   const rows = [...transactions]
     .sort((a, b) => a.date.localeCompare(b.date) || (a.id ?? 0) - (b.id ?? 0))
     .map((t) => {
@@ -27,6 +40,7 @@ export function transactionsCsv(transactions: Transaction[], categories: Categor
         'Deductible %': c ? String(c.deductiblePct) : '',
         'Deductible amount': c ? round2((t.amount * c.deductiblePct) / 100).toFixed(2) : '',
         Notes: safeText(t.notes),
+        Receipt: safeText(receiptFor.get(t.id!) ?? ''),
       }
     })
   return Papa.unparse(rows, { newline: '\r\n' })
@@ -54,7 +68,15 @@ export function summaryCsv(summary: Summary): string {
 }
 
 export function download(fileName: string, content: string, type = 'text/csv;charset=utf-8'): void {
-  const url = URL.createObjectURL(new Blob([content], { type }))
+  saveBlob(fileName, new Blob([content], { type }))
+}
+
+export function downloadBytes(fileName: string, content: Uint8Array, type = 'application/octet-stream'): void {
+  saveBlob(fileName, new Blob([content as Uint8Array<ArrayBuffer>], { type }))
+}
+
+function saveBlob(fileName: string, blob: Blob): void {
+  const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
   a.download = fileName

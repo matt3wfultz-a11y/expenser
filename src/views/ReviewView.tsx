@@ -1,10 +1,11 @@
 import { useMemo, useState } from 'react'
 import type { CategoryOptions } from '../categoryOptions'
 import { CategorySelect } from '../components/CategorySelect'
+import { ReceiptDialog } from '../components/ReceiptDialog'
 import { money, plural } from '../format'
 import { acceptSuggestions, setCategory, setNotes } from '../lib/db'
 import { yearOf } from '../lib/summary'
-import type { Transaction } from '../lib/types'
+import type { Receipt, Transaction } from '../lib/types'
 
 type Status = 'todo' | 'suggested' | 'done' | 'all'
 type Sort = 'date' | 'merchant' | 'amount'
@@ -24,16 +25,29 @@ const INITIAL_FILTERS: Filters = { status: 'todo', search: '', account: '', year
 
 interface Props {
   transactions: Transaction[]
+  receipts: Receipt[]
   options: CategoryOptions
 }
 
-export function ReviewView({ transactions, options }: Props) {
+export function ReviewView({ transactions, receipts, options }: Props) {
   const [filters, setFilters] = useState<Filters>(INITIAL_FILTERS)
   const { status, search, account, year, categoryFilter, sort } = filters
   const [page, setPage] = useState(0)
   const [selected, setSelected] = useState<Set<number>>(new Set())
   const [bulkCategory, setBulkCategory] = useState<string | null>(null)
   const [flash, setFlash] = useState<string | null>(null)
+  const [viewing, setViewing] = useState<number | null>(null)
+
+  const receiptsByTxn = useMemo(() => {
+    const m = new Map<number, Receipt[]>()
+    for (const r of receipts) {
+      if (r.transactionId === null) continue
+      m.set(r.transactionId, [...(m.get(r.transactionId) ?? []), r])
+    }
+    return m
+  }, [receipts])
+  const viewed = viewing === null ? undefined : receipts.find((r) => r.id === viewing)
+  const viewedTxn = viewed?.transactionId != null ? transactions.find((t) => t.id === viewed.transactionId) : undefined
 
   const accounts = useMemo(() => [...new Set(transactions.map((t) => t.account))].sort(), [transactions])
   const years = useMemo(() => [...new Set(transactions.map(yearOf))].sort().reverse(), [transactions])
@@ -48,7 +62,8 @@ export function ReviewView({ transactions, options }: Props) {
       if (year && yearOf(t) !== year) return false
       if (categoryFilter && t.categoryId !== categoryFilter && t.suggestedId !== categoryFilter) return false
       if (q) {
-        const hay = `${t.description} ${t.account} ${t.notes} ${t.amount.toFixed(2)}`.toLowerCase()
+        const linked = receiptsByTxn.get(t.id!) ?? []
+        const hay = `${t.description} ${t.account} ${t.notes} ${t.amount.toFixed(2)} ${linked.map((r) => `${r.merchant} ${r.orderNumber}`).join(' ')}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
@@ -58,7 +73,7 @@ export function ReviewView({ transactions, options }: Props) {
     if (sort === 'merchant') list.sort((a, b) => a.merchantKey.localeCompare(b.merchantKey) || a.date.localeCompare(b.date) || byId(a, b))
     if (sort === 'amount') list.sort((a, b) => b.amount - a.amount || byId(a, b))
     return list
-  }, [transactions, status, search, account, year, categoryFilter, sort])
+  }, [transactions, receiptsByTxn, status, search, account, year, categoryFilter, sort])
 
   function setFilter(patch: Partial<Filters>) {
     setFilters((f) => ({ ...f, ...patch }))
@@ -240,7 +255,15 @@ export function ReviewView({ transactions, options }: Props) {
             </thead>
             <tbody>
               {visible.map((t) => (
-                <Row key={t.id} t={t} options={options} selected={selected.has(t.id!)} onToggle={() => toggle(t.id!)} />
+                <Row
+                  key={t.id}
+                  t={t}
+                  options={options}
+                  receipts={receiptsByTxn.get(t.id!)}
+                  onViewReceipt={setViewing}
+                  selected={selected.has(t.id!)}
+                  onToggle={() => toggle(t.id!)}
+                />
               ))}
             </tbody>
           </table>
@@ -260,6 +283,16 @@ export function ReviewView({ transactions, options }: Props) {
           </button>
         </div>
       )}
+
+      {viewed && (
+        <ReceiptDialog
+          key={viewed.id}
+          receipt={viewed}
+          transaction={viewedTxn}
+          categoryLabel={viewedTxn?.categoryId ? options.labels.get(viewedTxn.categoryId) : undefined}
+          onClose={() => setViewing(null)}
+        />
+      )}
     </section>
   )
 }
@@ -267,11 +300,13 @@ export function ReviewView({ transactions, options }: Props) {
 interface RowProps {
   t: Transaction
   options: CategoryOptions
+  receipts?: Receipt[]
+  onViewReceipt: (id: number) => void
   selected: boolean
   onToggle: () => void
 }
 
-function Row({ t, options, selected, onToggle }: RowProps) {
+function Row({ t, options, receipts, onViewReceipt, selected, onToggle }: RowProps) {
   return (
     <tr className={selected ? 'selected' : ''}>
       <td className="check">
@@ -280,7 +315,19 @@ function Row({ t, options, selected, onToggle }: RowProps) {
       <td className="date">{t.date}</td>
       <td>
         <div>{t.description}</div>
-        <div className="muted small">{t.account}</div>
+        <div className="muted small">
+          {t.account}
+          {receipts?.map((r) => (
+            <button
+              key={r.id}
+              className="receipt-chip"
+              onClick={() => onViewReceipt(r.id!)}
+              title={`${r.merchant}: ${r.subject}`}
+            >
+              Receipt{r.orderNumber ? ` · ${r.orderNumber}` : ''}
+            </button>
+          ))}
+        </div>
       </td>
       <td className={`num${t.amount < 0 ? ' credit' : ''}`} title={t.amount < 0 ? 'Money in (refund or credit)' : undefined}>
         {money(t.amount)}

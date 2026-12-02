@@ -1,14 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
 import { clearAll, exportBackup, parseBackup, restoreBackup } from '../lib/db'
 import { download } from '../lib/export'
-import type { Transaction } from '../lib/types'
+import type { Receipt, Transaction } from '../lib/types'
 import { plural } from '../format'
 
 interface Props {
   transactions: Transaction[]
+  receipts: Receipt[]
 }
 
-export function DataView({ transactions }: Props) {
+function megabytes(bytes: number): string {
+  return bytes < 1_000_000 ? `${Math.max(1, Math.round(bytes / 1000))} KB` : `${(bytes / 1_000_000).toFixed(1)} MB`
+}
+
+export function DataView({ transactions, receipts }: Props) {
   const [persisted, setPersisted] = useState<boolean | null>(null)
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -31,7 +36,7 @@ export function DataView({ transactions }: Props) {
       const data = parseBackup(await file.text())
       const when = new Date(data.exportedAt).toLocaleString()
       const ok = confirm(
-        `Replace everything in this browser (${plural(transactions.length, 'transaction')}) with the backup from ${when} (${plural(data.transactions.length, 'transaction')})?`,
+        `Replace everything in this browser (${plural(transactions.length, 'transaction')}, ${plural(receipts.length, 'receipt')}) with the backup from ${when} (${plural(data.transactions.length, 'transaction')}, ${plural(data.receipts?.length ?? 0, 'receipt')})?`,
       )
       if (!ok) return
       await restoreBackup(data)
@@ -42,7 +47,12 @@ export function DataView({ transactions }: Props) {
   }
 
   async function wipe() {
-    if (!confirm(`Delete all ${plural(transactions.length, 'transaction')}, imports and custom categories from this browser?`)) return
+    if (
+      !confirm(
+        `Delete all ${plural(transactions.length, 'transaction')}, ${plural(receipts.length, 'receipt')}, imports, custom categories and Gmail settings from this browser?`,
+      )
+    )
+      return
     if (!confirm('This cannot be undone. Did you download a backup first?')) return
     await clearAll()
     setMessage('All data deleted.')
@@ -59,8 +69,8 @@ export function DataView({ transactions }: Props) {
       <div className="card">
         <h3>Where your data lives</h3>
         <p>
-          Everything you import stays in this browser on this device (in IndexedDB). It is never uploaded, not even to
-          GitHub. That also means it does not sync between devices or browsers, and clearing site data erases it.
+          Everything you import, email receipts included, stays in this browser on this device (in IndexedDB). It is never
+          uploaded, not even to GitHub; Gmail sync only downloads from Google. That also means it does not sync between devices or browsers, and clearing site data erases it.
           Download a backup now and then, and use it to move your data to another computer.
         </p>
         {persisted === false && (
@@ -76,7 +86,10 @@ export function DataView({ transactions }: Props) {
 
       <div className="card">
         <h3>Backup</h3>
-        <p className="muted">A JSON file with all transactions, categories and imports.</p>
+        <p className="muted">
+          A JSON file with all transactions, categories, imports and receipts, including the saved emails
+          {receipts.length > 0 && ` (${plural(receipts.length, 'receipt')}, about ${megabytes(receipts.reduce((s, r) => s + r.size, 0) * 1.37)})`}.
+        </p>
         <div className="row">
           <button className="primary" onClick={() => void backup()}>
             Download backup
@@ -100,7 +113,7 @@ export function DataView({ transactions }: Props) {
 
       <div className="card danger-zone">
         <h3>Delete everything</h3>
-        <p className="muted">Removes all transactions, imports and custom categories from this browser.</p>
+        <p className="muted">Removes all transactions, receipts, imports, custom categories and Gmail settings from this browser.</p>
         <button className="danger" onClick={() => void wipe()}>
           Delete all data
         </button>
