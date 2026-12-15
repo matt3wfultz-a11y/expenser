@@ -560,6 +560,25 @@ function defaultSince(lastSync: string | undefined): string {
   return `${now.getMonth() < 4 ? now.getFullYear() - 1 : now.getFullYear()}-01-01`
 }
 
+/** Counts down while Gmail has asked Expenser to pause. */
+function SlowDownNote({ until }: { until: number }) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [])
+  const left = Math.ceil((until - now) / 1000)
+  if (left <= 0) return null
+  return (
+    <>
+      <br />
+      <span className="small">
+        Gmail asked Expenser to slow down, so it is pausing for {plural(left, 'second')} and will then carry on.
+      </span>
+    </>
+  )
+}
+
 function describe(r: SaveResult & { found?: number; stopped?: boolean }): string {
   const parts: string[] = []
   if (r.found !== undefined) parts.push(`Found ${plural(r.found, 'matching email')}.`)
@@ -583,6 +602,7 @@ function GmailCard() {
 
   const [since, setSince] = useState<string | null>(null)
   const [progress, setProgress] = useState<SyncProgress | null>(null)
+  const [slowUntil, setSlowUntil] = useState<number | null>(null)
   const [result, setResult] = useState<string | null>(null)
   const [failures, setFailures] = useState<string[]>([])
   const [error, setError] = useState<string | null>(null)
@@ -604,6 +624,7 @@ function GmailCard() {
     setError(null)
     setResult(null)
     setFailures([])
+    setSlowUntil(null)
     const signIn = googleSignIn(clientId)
     const controller = new AbortController()
     abort.current = controller
@@ -611,7 +632,7 @@ function GmailCard() {
       setProgress({ phase: 'searching', done: 0, total: 0 })
       // Ask for the token first, while the click still counts as the user's, so the popup can open.
       await signIn.getToken()
-      const api = gmailApi(signIn.getToken)
+      const api = gmailApi(signIn.getToken, { signal: controller.signal, onSlowDown: (ms) => setSlowUntil(Date.now() + ms) })
       const profile = await api.profile()
       await setSetting('gmailAccount', profile.emailAddress)
       const r: SyncResult = await syncGmail({ api, query, since: sinceValue, pdfText, onProgress: setProgress, signal: controller.signal })
@@ -619,9 +640,11 @@ function GmailCard() {
       setSince(null)
       void navigator.storage?.persist?.()
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      if (controller.signal.aborted) setResult('Sync stopped. The receipts read so far are saved; sync again to continue.')
+      else setError(e instanceof Error ? e.message : String(e))
     } finally {
       setProgress(null)
+      setSlowUntil(null)
       abort.current = null
     }
   }
@@ -667,6 +690,7 @@ function GmailCard() {
               <button className="link small" onClick={() => abort.current?.abort()}>
                 Stop
               </button>
+              {slowUntil && <SlowDownNote key={slowUntil} until={slowUntil} />}
             </p>
           )}
           <details className="settings">

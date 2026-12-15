@@ -49,48 +49,160 @@ interface ApiError {
   error?: { code?: number; message?: string; status?: string; errors?: { reason?: string }[] }
 }
 
-async function describeError(res: Response): Promise<string> {
+interface ErrorInfo {
+  status: number
+  message: string
+  reasons: string[]
+  /** Google's error status, like RESOURCE_EXHAUSTED. */
+  code: string
+  retryAfter: string | null
+}
+
+async function readError(res: Response): Promise<ErrorInfo> {
   let body: ApiError = {}
   try {
     body = (await res.json()) as ApiError
   } catch {
-    // Not JSON; fall through to the status code.
+    // Not JSON; go by the status code.
   }
-  const message = body.error?.message ?? ''
-  const reasons = (body.error?.errors ?? []).map((e) => e.reason)
-  if (reasons.includes('accessNotConfigured') || /has not been used|is disabled/i.test(message)) {
+  return {
+    status: res.status,
+    message: body.error?.message ?? '',
+    reasons: (body.error?.errors ?? []).map((e) => e.reason ?? ''),
+    code: body.error?.status ?? '',
+    retryAfter: res.headers.get('Retry-After'),
+  }
+}
+
+const isDailyLimit = (e: ErrorInfo) => e.reasons.includes('dailyLimitExceeded') || /per day/i.test(e.message)
+
+const RATE_REASONS = new Set(['rateLimitExceeded', 'userRateLimitExceeded', 'quotaExceeded'])
+
+/** Gmail's "slow down": too many requests in the last minute. Waiting fixes it. */
+function isRateLimit(e: ErrorInfo): boolean {
+  if (isDailyLimit(e)) return false
+  if (e.status === 429) return true
+  return (
+    e.status === 403 &&
+    (e.reasons.some((r) => RATE_REASONS.has(r)) || e.code === 'RESOURCE_EXHAUSTED' || /quota exceeded|rate limit|too many requests/i.test(e.message))
+  )
+}
+
+function describeError(e: ErrorInfo): string {
+  if (e.reasons.includes('accessNotConfigured') || /has not been used|is disabled/i.test(e.message)) {
     return 'The Gmail API is turned off in your Google Cloud project. Turn it on (APIs & Services → Library → Gmail API), wait a minute, and sync again.'
   }
-  if (res.status === 403 && (reasons.includes('insufficientPermissions') || /insufficient/i.test(message))) {
+  if (isDailyLimit(e)) {
+    return 'Your Google Cloud project has used up its Gmail allowance for today. The receipts read so far are saved: sync again tomorrow to continue.'
+  }
+  if (isRateLimit(e)) {
+    return 'Gmail is limiting how fast Expenser can read your mail. The receipts read so far are saved: wait a few minutes and click Sync Gmail again to continue.'
+  }
+  if (e.status === 403 && (e.reasons.includes('insufficientPermissions') || /insufficient/i.test(e.message))) {
     return 'Expenser was not given permission to read Gmail. Sync again and allow "View your email messages and settings".'
   }
-  if (res.status === 401) return 'Google sign-in expired. Sync again to sign in.'
-  return `Gmail returned an error (${res.status}${message ? `: ${message}` : ''}).`
+  if (e.status === 401) return 'Google sign-in expired. Sync again to sign in.'
+  return `Gmail returned an error (${e.status}${e.message ? `: ${e.message}` : ''}).`
+}
+
+/** Retry-After is seconds or a date; returns milliseconds within 1 s–2 min, or null. */
+function retryAfterMs(header: string | null, now: number): number | null {
+  if (!header) return null
+  const seconds = Number(header)
+  const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(header) - now
+  return Number.isFinite(ms) ? Math.min(Math.max(ms, 1000), 120_000) : null
+}
+
+// Gmail allows each user 15,000 quota units a minute, and reading one email
+// costs 5. Starting requests at least 40 ms apart keeps a sync at about half
+// of that. If Gmail still says "slow down", every request pauses, retries,
+// and the rest of the sync goes more slowly.
+const SPACING_MS = 40
+const MAX_SPACING_MS = 250
+/** Seconds to pause after each "slow down" in a row, unless Gmail says how long. */
+const SLOW_DOWN_WAITS = [5, 15, 30, 60, 60, 60]
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal!.reason)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 export function gmailApi(
   getToken: TokenProvider,
-  options: { fetch?: typeof fetch; delay?: (ms: number) => Promise<void> } = {},
+  options: {
+    fetch?: typeof fetch
+    delay?: (ms: number) => Promise<void>
+    now?: () => number
+    /** Stops waiting and downloading. */
+    signal?: AbortSignal
+    /** Gmail asked to slow down; every request now waits about `ms`. */
+    onSlowDown?: (ms: number) => void
+  } = {},
 ): GmailApi {
+  const { signal, onSlowDown } = options
   const doFetch = options.fetch ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init))
-  const delay = options.delay ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
+  const delay = options.delay ?? ((ms: number) => sleep(ms, signal))
+  const now = options.now ?? Date.now
+
+  // Shared by all requests in flight, so a pause holds every one of them.
+  let nextStart = 0
+  let spacing = SPACING_MS
+  let pausedUntil = 0
+
+  async function wait(ms: number) {
+    if (ms > 0) await delay(ms)
+    signal?.throwIfAborted()
+  }
+
+  /** Wait for this request's turn. */
+  async function turn() {
+    const t = now()
+    const start = Math.max(t, nextStart)
+    nextStart = start + spacing
+    await wait(start - t)
+  }
 
   async function call<T>(path: string): Promise<T> {
     let fresh = false
-    for (let attempt = 0; ; attempt++) {
+    let hiccups = 0
+    let slowDowns = 0
+    for (;;) {
+      await turn()
       const token = await getToken(fresh)
-      const res = await doFetch(`${API}${path}`, { headers: { Authorization: `Bearer ${token}` } })
+      const res = await doFetch(`${API}${path}`, { headers: { Authorization: `Bearer ${token}` }, signal })
       if (res.ok) return (await res.json()) as T
       if (res.status === 401 && !fresh) {
         fresh = true
         continue
       }
-      // Rate limits and server hiccups: back off and retry a few times.
-      if ((res.status === 429 || res.status >= 500) && attempt < 4) {
-        await delay(500 * 2 ** attempt)
+      // Server hiccups: back off briefly and retry a few times.
+      if (res.status >= 500 && hiccups < 4) {
+        await wait(500 * 2 ** hiccups++)
         continue
       }
-      throw new GmailError(await describeError(res))
+      const e = await readError(res)
+      if (isRateLimit(e) && slowDowns < SLOW_DOWN_WAITS.length) {
+        const pause = retryAfterMs(e.retryAfter, now()) ?? SLOW_DOWN_WAITS[slowDowns] * 1000
+        slowDowns++
+        const t = now()
+        // Requests already in flight get refused too; only a new pause slows the sync down further.
+        if (t >= pausedUntil) spacing = Math.min(spacing * 2, MAX_SPACING_MS)
+        pausedUntil = Math.max(pausedUntil, t + pause)
+        nextStart = Math.max(nextStart, pausedUntil)
+        onSlowDown?.(pausedUntil - t)
+        continue
+      }
+      throw new GmailError(describeError(e))
     }
   }
 
@@ -132,10 +244,16 @@ export interface SyncResult extends SaveResult {
 async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
   const out = new Array<R>(items.length)
   let next = 0
+  let failed = false
   const worker = async () => {
-    while (next < items.length) {
+    while (!failed && next < items.length) {
       const i = next++
-      out[i] = await fn(items[i])
+      try {
+        out[i] = await fn(items[i])
+      } catch (e) {
+        failed = true // don't start the rest
+        throw e
+      }
     }
   }
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
@@ -175,7 +293,17 @@ export async function syncGmail(options: {
       break
     }
     onProgress?.({ phase: 'downloading', done: i, total: todo.length })
-    const batch = await mapLimit(todo.slice(i, i + BATCH), 4, async (id) => ({ gmailId: id, ...(await api.getRaw(id)) }))
+    let batch
+    try {
+      batch = await mapLimit(todo.slice(i, i + BATCH), 4, async (id) => ({ gmailId: id, ...(await api.getRaw(id)) }))
+    } catch (e) {
+      // Stopped mid-batch: the emails saved so far are kept, the rest are read next time.
+      if (signal?.aborted) {
+        result.stopped = true
+        break
+      }
+      throw e
+    }
     const r = await saveEmails(batch, database, pdfText)
     result.added += r.added
     result.linked += r.linked

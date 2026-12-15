@@ -127,6 +127,10 @@ How the access works:
   connection settings) revokes it.
 - Emails go straight from Google's API to your browser. Nothing goes through
   any other server.
+- Gmail limits how fast one account can be read. Expenser paces its downloads
+  to stay under that limit, and if Gmail still asks it to slow down, it pauses
+  and carries on by itself. If Gmail keeps refusing, the sync stops with a
+  message; the receipts read so far are kept, so sync again a few minutes later.
 - When you view a receipt, images and styles that would load from the web are
   removed, since they can report that the email was opened. Tick **Load images
   from the web** to see them.

@@ -78,6 +78,123 @@ describe('gmailApi', () => {
     await expect(off.profile()).rejects.toThrow(/Gmail API is turned off/)
     await expect(off.profile()).rejects.toBeInstanceOf(GmailError)
   })
+
+  /** A pretend clock: waiting moves it forward instead of sleeping. */
+  function clock() {
+    let t = 1_000_000
+    const waits: number[] = []
+    return { waits, now: () => t, delay: async (ms: number) => void (waits.push(ms), (t += ms)) }
+  }
+
+  // What Gmail sent back when a sync read mail too fast.
+  const perMinuteQuota = () =>
+    json(
+      {
+        error: {
+          code: 403,
+          message:
+            "Quota exceeded for quota metric 'Total Query Cost' and limit 'Units per minute per user' of service 'gmail.googleapis.com' for consumer 'project_number:123'.",
+          status: 'PERMISSION_DENIED',
+        },
+      },
+      403,
+    )
+
+  it('spaces requests out to stay under Gmail’s per-minute limit', async () => {
+    const c = clock()
+    const starts: number[] = []
+    const api = gmailApi(async () => 't', {
+      ...c,
+      fetch: async () => {
+        starts.push(c.now() - 1_000_000)
+        return json({ emailAddress: 'me@example.com' })
+      },
+    })
+    for (let i = 0; i < 3; i++) await api.profile()
+    expect(starts).toEqual([0, 40, 80])
+  })
+
+  it('pauses and retries when Gmail says it is reading too fast', async () => {
+    const c = clock()
+    const slowDowns: number[] = []
+    let calls = 0
+    const api = gmailApi(async () => 't', {
+      ...c,
+      onSlowDown: (ms) => slowDowns.push(ms),
+      fetch: async () => (++calls <= 2 ? perMinuteQuota() : json({ emailAddress: 'me@example.com' })),
+    })
+    expect(await api.profile()).toEqual({ emailAddress: 'me@example.com' })
+    expect(c.waits).toEqual([5000, 15000])
+    expect(slowDowns).toEqual([5000, 15000])
+  })
+
+  it('slows down once when several downloads are refused together', async () => {
+    // The clock stands still here, as the three refusals arrive together.
+    const waits: number[] = []
+    const slowDowns: number[] = []
+    let calls = 0
+    const api = gmailApi(async () => 't', {
+      now: () => 1_000_000,
+      delay: async (ms) => void waits.push(ms),
+      onSlowDown: (ms) => slowDowns.push(ms),
+      fetch: async () => (++calls <= 3 ? perMinuteQuota() : json({ raw: '', internalDate: '1' })),
+    })
+    await Promise.all([api.getRaw('a'), api.getRaw('b'), api.getRaw('c')])
+    expect(slowDowns).toEqual([5000, 5000, 5000])
+    // Later requests go 80 ms apart: twice as slow as before, not 8 times.
+    await api.getRaw('d')
+    await api.getRaw('e')
+    expect(waits.at(-1)! - waits.at(-2)!).toBe(80)
+  })
+
+  it('waits as long as Gmail asks', async () => {
+    const c = clock()
+    let calls = 0
+    const api = gmailApi(async () => 't', {
+      ...c,
+      fetch: async () => (++calls === 1 ? new Response('', { status: 429, headers: { 'Retry-After': '7' } }) : json({ emailAddress: 'a' })),
+    })
+    await api.profile()
+    expect(c.waits).toEqual([7000])
+  })
+
+  it('gives up with a clear message if Gmail keeps saying slow down', async () => {
+    const c = clock()
+    let calls = 0
+    const api = gmailApi(async () => 't', {
+      ...c,
+      fetch: async () => {
+        calls++
+        return perMinuteQuota()
+      },
+    })
+    await expect(api.profile()).rejects.toThrow(/limiting how fast.*read so far are saved/)
+    expect(calls).toBe(7)
+    expect(c.waits).toEqual([5000, 15000, 30000, 60000, 60000, 60000])
+  })
+
+  it('does not retry a daily limit', async () => {
+    let calls = 0
+    const api = gmailApi(async () => 't', {
+      delay: noDelay,
+      fetch: async () => {
+        calls++
+        return json({ error: { code: 403, message: 'Daily Limit Exceeded', errors: [{ reason: 'dailyLimitExceeded' }] } }, 403)
+      },
+    })
+    await expect(api.profile()).rejects.toThrow(/allowance for today/)
+    expect(calls).toBe(1)
+  })
+
+  it('stops a pause when the sync is stopped', async () => {
+    const controller = new AbortController()
+    const api = gmailApi(async () => 't', {
+      signal: controller.signal,
+      onSlowDown: () => controller.abort(),
+      fetch: async () => perMinuteQuota(),
+    })
+    await expect(api.profile()).rejects.toMatchObject({ name: 'AbortError' })
+  })
 })
 
 describe('syncGmail', () => {
@@ -137,6 +254,20 @@ describe('syncGmail', () => {
     const controller = new AbortController()
     controller.abort()
     const result = await syncGmail({ api: fakeApi([]), query: 'q', since: '2026-01-01', database, signal: controller.signal })
+    expect(result).toMatchObject({ stopped: true, added: 0 })
+    expect(await getSetting('gmailLastSync', database)).toBeUndefined()
+  })
+
+  it('reports a stop in the middle of a batch as stopped, not as an error', async () => {
+    const controller = new AbortController()
+    const api: GmailApi = {
+      ...fakeApi([]),
+      getRaw: async () => {
+        controller.abort()
+        throw controller.signal.reason
+      },
+    }
+    const result = await syncGmail({ api, query: 'q', since: '2026-01-01', database, signal: controller.signal })
     expect(result).toMatchObject({ stopped: true, added: 0 })
     expect(await getSetting('gmailLastSync', database)).toBeUndefined()
   })
